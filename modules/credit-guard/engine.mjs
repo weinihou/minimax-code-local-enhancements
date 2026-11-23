@@ -1,12 +1,18 @@
-import { createState, advancePeriod, recordBalance, configureSession, getEligibleResumes, cancelResume } from './core.mjs';
+import { createState, advancePeriod, recordBalance, configureSession, cancelResume,
+  pauseLive, pauseResumableNow, clearBaseline } from './core.mjs';
 import { captureOf, sameCapture, nextReset } from './lib.mjs';
 const liveTasks = s => (s.tasks || []).filter(t => [0, 1, 2].includes(t.status));
 const errorText = e => String(e?.message || e).slice(0, 500);
+const GAP_MS = 60_000;            // 超过这个间隔说明进程被挂起过（机器休眠）
+const RESUME_GRACE_MS = 90_000;    // 醒来后的观察窗口：状态没稳之前不判定为用户接管
+const RESUME_RETRY_MS = 10_000;   // 拉起失败后的重试间隔
+const RESUME_ATTEMPTS = 6;         // 拉起失败的重试次数上限
 export class GuardEngine {
   constructor({ state, call, save, now = Date.now }) {
     this.state = state || { engine: createState(now()), processed: [], lastFreshAt: null, scope: null };
     this.call = call; this.save = save; this.now = now;
     this.nextSample = 0;
+    this.recoveryUntil = 0;
   }
   item(id) { return this.state.engine.sessions.find(s => s.sessionId === id); }
   async persist() { this.state.updatedAt = this.now(); await this.save(this.state); }
@@ -19,6 +25,10 @@ export class GuardEngine {
       this.state.engine.balanceBaseline = null;
     }
     this.state.scope = read.scope;
+    if (this.now() - (this.state.lastFreshAt || 0) > 60000) {
+      // 超过一分钟没有成功读数，这段消费无从得知：重新取基线，不把差额算到会话头上
+      this.state.engine = clearBaseline(this.state.engine);
+    }
     this.state.engine = recordBalance(this.state.engine, { balance: read.balance }, this.now()).state;
     this.state.lastFreshAt = read.fetchedAt; this.state.creditError = null;
     return read.balance;
@@ -35,7 +45,17 @@ export class GuardEngine {
         this.state.engine = configureSession(this.state.engine, { ...cmd, agentName: snap.agentName, balance }, this.now());
         const item = this.item(cmd.sessionId);
         if (!cmd.enabled) { item.budgetPause = null; item.phase = 'disabled'; }
-        else { item.phase = item.budgetPause ? 'paused' : 'active'; item.enabledAt = this.now(); }
+        else {
+          if (item.budgetPause && !pauseLive(item)) {
+            // 旧的暂停记录已经无法恢复：别留一个永不恢复的假暂停
+            item.budgetPause = null;
+            item.phase = 'active';
+            item.error = null;
+          } else {
+            item.phase = item.budgetPause ? 'paused' : 'active';
+          }
+          item.enabledAt = this.now();
+        }
       } else if (cmd.kind === 'cancelResume' || cmd.kind === 'watchdogStop') {
         if (this.item(cmd.sessionId)) {
           this.state.engine = cancelResume(this.state.engine, cmd.sessionId, this.now());
@@ -82,36 +102,85 @@ export class GuardEngine {
       return;
     }
     const pause = item.budgetPause;
+    if (pause && !pauseLive(item)) {
+      // 暂停记录已失效（用户接管过）：清掉，别留一个永不恢复的假暂停
+      item.budgetPause = null;
+      item.phase = 'manual';
+      item.error = '此前的自动恢复已取消，请手动继续该会话';
+      return;
+    }
     if (pause?.ownership === 'budget' && pause.capture) {
-      if (snap.running || snap.waiting || !sameCapture(pause.capture, captureOf(snap))
-        || (snap.goal && snap.goal.status !== 'paused')) {
+      const unstable = snap.running || snap.waiting || !sameCapture(pause.capture, captureOf(snap))
+        || (snap.goal && snap.goal.status !== 'paused');
+      if (unstable) {
+        if (this.now() < this.recoveryUntil) {
+          // 刚醒来，状态还没稳：先观察，别把瞬时状态当作用户接管
+          item.error = '唤醒后会话状态待确认，正在等待稳定后恢复';
+          return;
+        }
         this.state.engine = cancelResume(this.state.engine, item.sessionId, this.now());
         this.item(item.sessionId).phase = 'manual';
         return;
       }
-      if (getEligibleResumes(this.state.engine).some(s => s.sessionId === item.sessionId)
-        && this.state.lastFreshAt && this.now() - this.state.lastFreshAt <= 60000) {
+      const fresh = this.state.lastFreshAt && this.now() - this.state.lastFreshAt <= 60000;
+      const exhausted = item.spent > 0 && item.spent >= item.limit;
+      const staleUsed = pause.reason === 'stale'
+        && item.staleResumedInPeriod === this.state.engine.periodKey;
+      if (pauseResumableNow(item) && fresh && !exhausted && !staleUsed
+        && this.now() >= (item.resumeRetryAt || 0)) {
         if (!snap.goal && snap.continuation !== 1) { pause.resumeAllowed = false; item.phase = 'manual'; item.error = '历史状态不可续跑，已取消自动恢复'; return; }
         const capture = pause.capture;
+        const reason = pause.reason;
         pause.resumeAllowed = false; item.phase = 'resuming'; item.resumeClaimedAt = this.now();
         await this.persist();
-        const result = await this.call('resume', item.sessionId, capture);
-        item.budgetPause = null;
+        let result;
+        try { result = await this.call('resume', item.sessionId, capture); }
+        catch (e) { result = { error: errorText(e) }; }
         const accepted = result === true || result?.started === true || result?.ok === true;
-        item.phase = accepted ? 'active' : 'manual';
-        item.error = accepted ? null : (result?.error || result?.reason || '续跑未启动，请手动确认');
+        if (accepted) {
+          item.budgetPause = null;
+          item.phase = 'active';
+          item.error = null;
+          item.resumeAttempts = 0;
+          item.resumeRetryAt = 0;
+          if (reason === 'stale') item.staleResumedInPeriod = this.state.engine.periodKey;
+        } else {
+          // 拉起没成功：保留暂停记录继续重试，别一次失败就把守卫撤了
+          pause.resumeAllowed = true;
+          item.resumeAttempts = (item.resumeAttempts || 0) + 1;
+          item.resumeRetryAt = this.now() + RESUME_RETRY_MS;
+          item.phase = 'paused';
+          item.error = result?.error || result?.reason || '续跑未启动，正在重试';
+          if (item.resumeAttempts >= RESUME_ATTEMPTS) {
+            item.budgetPause = null;
+            item.phase = 'manual';
+            item.error = '续跑多次未成功，请手动确认';
+          }
+        }
         await this.persist();
       }
       return;
     }
     const reached = item.spent > 0 && item.spent >= item.limit;
-    const stale = this.now() - (this.state.lastFreshAt || item.enabledAt || 0) > 60000;
+    // 刚醒来时从醒来那一刻重新计时：睡着期间读不到积分，不算作读数异常
+    const since = Math.max(this.state.lastFreshAt || 0, this.state.wokeAt || 0);
+    const stale = this.now() - (since || item.enabledAt || 0) > 60000;
     if ((reached || stale) && (snap.running || liveTasks(snap).length || snap.goal?.status === 'active')) {
       if (snap.waiting) { item.error = '会话正在等待确认，未自动恢复或接管'; return; }
       await this.beginStop(item, snap, stale ? 'stale' : 'budget');
+    } else if (item.phase === 'active') {
+      // 恢复正常后清掉过期报错，避免健康会话还挂着旧错误
+      item.error = null;
     }
   }
   async tick() {
+    const now = this.now();
+    // 上一轮到现在间隔过长 = 进程被挂起过（机器休眠）。睡着期间读不到积分，
+    // 不算读数异常，也不能据此判定超限：过期计时从醒来重新开始。
+    if (this.state.updatedAt && now - this.state.updatedAt > GAP_MS) {
+      this.state.wokeAt = now;
+      this.recoveryUntil = now + RESUME_GRACE_MS;
+    }
     this.state.engine = advancePeriod(this.state.engine, this.now()).state;
     const commands = await this.call('drain');
     for (const command of commands || []) await this.command(command);

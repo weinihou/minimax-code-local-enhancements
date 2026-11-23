@@ -5,6 +5,7 @@ let stopping = false;
 process.on('SIGTERM', () => { stopping = true; });
 process.on('SIGINT', () => { stopping = true; });
 import { GuardEngine } from './engine.mjs';
+import { cancelPendingResumes } from './core.mjs';
 import { loadJSON, saveJSON, inject, pageCall, evalInApp } from './lib.mjs';
 const lock = net.createServer(socket => socket.destroy());
 lock.on('error', e => { process.stderr.write('credit-guard: ' + e.message + '\n'); process.exit(e.code === 'EADDRINUSE' ? 0 : 1); });
@@ -36,9 +37,10 @@ lock.listen(19334, '127.0.0.1', async () => {
     }
     await new Promise(resolve => setTimeout(resolve, 3000));
   }
-  for (const item of engine.state.engine.sessions) {
-    if (item.budgetPause) { item.budgetPause.resumeAllowed = false; item.budgetPause.ownership = 'manual'; item.phase = 'manual'; }
-  }
+  // 只有明确停用才取消待恢复的会话；进程重启要保留等待中的自动恢复
+  const stillEnabled = (await loadJSON('enabled.json', { enabled: false })).enabled === true
+    && await authorized();
+  engine.state.engine = cancelPendingResumes(engine.state.engine, { enabled: stillEnabled });
   await engine.persist();
   try { await evalInApp('window.__CREDIT_GUARD_PAGE__?.dispose(); window.__CREDIT_GUARD_UI__?.dispose(); true'); } catch {}
   lock.close(); process.exit(0);

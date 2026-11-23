@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   getPeriodKey, createState, configureSession, recordBalance, advancePeriod,
   captureBudgetPause, cancelResume, getEligibleResumes, getPauseCandidates, takeBudgetResume,
+  pauseLive, pauseResumableNow, clearBaseline, cancelPendingResumes,
 } from '../modules/credit-guard/core.mjs';
 
 const now = Date.parse('2026-11-18T01:00:00+08:00');
@@ -139,4 +140,39 @@ test('invalid limits fail and pause ownership cannot be captured prematurely or 
   const state = configureSession(createState(now), config('a'), now);
   assert.throws(() => captureBudgetPause(state, 'a', capture, now), /budget/);
   assert.throws(() => captureBudgetPause(paused(), 'a', capture, now), /already/);
+});
+
+test('a cancelled pause is dead while a stale stop stays resumable before the next period', () => {
+  const state = paused();
+  assert.equal(pauseLive(item(state)), true);
+  assert.equal(pauseResumableNow(item(state)), false);
+  const rolled = advancePeriod(state, nextPeriod).state;
+  assert.equal(pauseResumableNow(item(rolled)), true);
+  const cancelled = cancelResume(rolled, 'a', nextPeriod);
+  assert.equal(pauseLive(item(cancelled)), false);
+  assert.equal(pauseResumableNow(item(cancelled)), false);
+  const stale = configureSession(createState(now), config('a'), now);
+  stale.sessions[0].budgetPause = { ownership: 'budget', periodKey: stale.periodKey,
+    resumeAllowed: true, resumeEligible: false, capture, reason: 'stale' };
+  assert.equal(pauseResumableNow(item(stale)), true);
+});
+
+test('clearing the baseline drops an unknown spending window', () => {
+  let state = configureSession(createState(now), config('a'), now);
+  state = sample(state, 100);
+  state = sample(state, 90);
+  assert.equal(item(state).spent, 10);
+  state = clearBaseline(state);
+  assert.equal(state.balanceBaseline, null);
+  state = sample(state, 85);
+  assert.equal(item(state).spent, 10);
+});
+
+test('a daemon restart keeps pending resumes but an explicit disable cancels them', () => {
+  const state = paused();
+  const kept = cancelPendingResumes(state, { enabled: true });
+  assert.equal(pauseLive(item(kept)), true);
+  const cancelled = cancelPendingResumes(state, { enabled: false });
+  assert.equal(pauseLive(item(cancelled)), false);
+  assert.equal(item(cancelled).phase, 'manual');
 });

@@ -42,6 +42,19 @@ export function getEligibleResumes(state) {
       capture: copy(item.budgetPause.capture) }));
 }
 
+// 暂停记录是否还活着：用户接管或被取消后 resumeAllowed 为 false，记录只剩痕迹。
+export function pauseLive(item) {
+  const pause = item.budgetPause;
+  return Boolean(pause) && pause.ownership === 'budget' && pause.resumeAllowed === true;
+}
+
+// 现在能不能拉起：跨过计量周期后限额停机可以恢复；读数中断停机只要读数恢复即可。
+export function pauseResumableNow(item) {
+  if (!pauseLive(item)) return false;
+  const pause = item.budgetPause;
+  return Boolean(pause.resumeEligible) || pause.reason === 'stale';
+}
+
 export function advancePeriod(state, now = Date.now()) {
   const next = copy(state);
   const periodKey = getPeriodKey(now);
@@ -87,6 +100,13 @@ export function getPauseCandidates(state) {
       limit: item.limit, spent: item.spent, periodKey: item.periodKey }));
 }
 
+// 读数中断期间的消费无从得知：重新取基线，这段差额不再计入任何会话。
+export function clearBaseline(state) {
+  const next = copy(state);
+  next.balanceBaseline = null;
+  return next;
+}
+
 // stale includes failed/missing reads: their payload must never replace the baseline.
 export function recordBalance(state, { balance, stale = false }, now = Date.now()) {
   if (typeof stale !== 'boolean') throw new TypeError('stale must be boolean');
@@ -127,6 +147,20 @@ export function cancelResume(state, sessionId, now = Date.now()) {
     Object.assign(item.budgetPause, {
       ownership: 'manual', resumeAllowed: false, resumeEligible: false,
     });
+  }
+  return next;
+}
+
+// 只有明确停用才取消待恢复的会话：进程重启不该毁掉等待中的自动恢复
+export function cancelPendingResumes(state, { enabled }) {
+  if (enabled) return state;
+  const next = copy(state);
+  for (const item of next.sessions) {
+    if (item.budgetPause) {
+      item.budgetPause.resumeAllowed = false;
+      item.budgetPause.ownership = 'manual';
+      item.phase = 'manual';
+    }
   }
   return next;
 }
