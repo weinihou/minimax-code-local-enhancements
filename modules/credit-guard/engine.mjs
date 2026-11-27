@@ -7,6 +7,18 @@ const GAP_MS = 60_000;            // 超过这个间隔说明进程被挂起过�
 const RESUME_GRACE_MS = 90_000;    // 醒来后的观察窗口：状态没稳之前不判定为用户接管
 const RESUME_RETRY_MS = 10_000;   // 拉起失败后的重试间隔
 const RESUME_ATTEMPTS = 6;         // 拉起失败的重试次数上限
+
+// 恢复是否真的动过会话：会话在跑、goal 变活跃、或出现了新消息/goal 更新。
+// 指纹不完整时不算证据——宁可重试，也不能凭空认定已经恢复。
+function resumeEvident(pause, snap) {
+  if (!snap) return false;
+  if (snap.running) return true;
+  if (snap.goal?.status === 'active') return true;
+  const before = pause?.capture;
+  if (!before || !Object.hasOwn(before, 'lastMsgId')) return false;
+  return before.lastMsgId !== (snap.lastMsgId ?? null)
+    || before.goalUpdatedAt !== (snap.goal?.updatedAt ?? null);
+}
 export class GuardEngine {
   constructor({ state, call, save, now = Date.now }) {
     this.state = state || { engine: createState(now()), processed: [], lastFreshAt: null, scope: null };
@@ -83,6 +95,7 @@ export class GuardEngine {
   async observe(item) {
     const snap = await this.call('snapshot', item.sessionId);
     if (snap.archived) { item.enabled = false; item.budgetPause = null; item.phase = 'disabled'; return; }
+    const pause = item.budgetPause;
     if (item.phase === 'stopping' || item.phase === 'stop-error') {
       if (!snap.running && !liveTasks(snap).length && (!snap.goal || snap.goal.status !== 'active')) {
         item.phase = 'paused'; item.budgetPause.capture = captureOf(snap);
@@ -96,12 +109,22 @@ export class GuardEngine {
       return;
     }
     if (item.phase === 'resuming') {
-      // A persisted claim is never replayed after a crash.
-      item.phase = snap.running || snap.goal?.status === 'active' ? 'active' : 'manual';
-      if (item.phase === 'manual') item.error = '续跑未启动或已结束；请手动确认';
+      // 上次认领之后进程可能就没了（合盖休眠、崩溃）：有证据说明续跑真的发生了才算成功，
+      // 否则退回可重试的暂停态——一次中断不该把自动恢复永久取消。
+      if (resumeEvident(pause, snap)) {
+        item.budgetPause = null;
+        item.phase = 'active';
+        item.error = null;
+        item.resumeAttempts = 0;
+        item.resumeRetryAt = 0;
+      } else {
+        if (pause) pause.resumeAllowed = true;
+        item.phase = 'paused';
+        item.resumeRetryAt = 0;
+        item.error = '上次的自动恢复没有真正启动，正在重试';
+      }
       return;
     }
-    const pause = item.budgetPause;
     if (pause && !pauseLive(item)) {
       // 暂停记录已失效（用户接管过）：清掉，别留一个永不恢复的假暂停
       item.budgetPause = null;
@@ -131,7 +154,9 @@ export class GuardEngine {
         if (!snap.goal && snap.continuation !== 1) { pause.resumeAllowed = false; item.phase = 'manual'; item.error = '历史状态不可续跑，已取消自动恢复'; return; }
         const capture = pause.capture;
         const reason = pause.reason;
-        pause.resumeAllowed = false; item.phase = 'resuming'; item.resumeClaimedAt = this.now();
+        // 不在这里清掉 resumeAllowed：暂停记录要活到确认恢复成功为止。
+        // 中途重启或跨过计量周期时，这段暂停才仍有机会被拉起。
+        item.phase = 'resuming'; item.resumeClaimedAt = this.now();
         await this.persist();
         let result;
         try { result = await this.call('resume', item.sessionId, capture); }

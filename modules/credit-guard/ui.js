@@ -30,7 +30,8 @@
     .credit-guard-shield { display:inline-flex; flex:0 0 14px; width:14px; height:14px;
       align-items:center; justify-content:center; margin-right:0; vertical-align:middle;
       color:#a78bfa; cursor:help; }
-    .credit-guard-shield[data-paused="true"] { color:#fbbf24; }
+    .credit-guard-shield[data-paused="paused"] { color:#fbbf24; }
+    .credit-guard-shield[data-paused="manual"] { color:#94a3b8; }
     .credit-guard-shield svg { width:14px; height:14px; display:block; }
     .credit-guard-entry { cursor:pointer; }
     .credit-guard-dialog { position:fixed; z-index:2147483647; box-sizing:border-box;
@@ -82,14 +83,15 @@
       }
       if (shield.parentNode !== title.parentNode || shield.nextSibling !== title) title.before(shield);
       const paused = ['paused', 'stopping', 'error'].includes(record.phase);
-      const pausedValue = String(paused);
-      if (shield.dataset.paused !== pausedValue) {
-        shield.dataset.paused = pausedValue;
+      const manual = record.phase === 'manual';
+      const state = paused ? 'paused' : manual ? 'manual' : 'active';
+      if (shield.dataset.paused !== state) {
+        shield.dataset.paused = state;
         shield.querySelector('.credit-guard-pause').style.display = paused ? '' : 'none';
       }
       const tooltip = `积分限额：${record.limit ?? 0}\n已消耗：${record.spent ?? 0}\n下次重置：${resetText(record.nextReset)}${record.error ? '\n错误：' + String(record.error) : ''}`;
       if (shield.title !== tooltip) shield.title = tooltip;
-      const label = paused ? '积分限额已暂停' : '已启用积分限额';
+      const label = paused ? '积分限额已暂停' : manual ? '积分限额已取消自动恢复' : '已启用积分限额';
       if (shield.getAttribute('aria-label') !== label) shield.setAttribute('aria-label', label);
       active.add(shield);
     });

@@ -3,6 +3,9 @@
   if (window.__CREDIT_GUARD_PAGE__?.version === 2) return;
   window.__CREDIT_GUARD_PAGE__?.dispose();
 
+  // 续跑请求要在这个窗口内被客户端接上，否则不算恢复成功。
+  const RESUME_START_TIMEOUT_MS = 10000;
+
   let req = window.__QB_QUOTA__?.req;
   if (!req) {
     const chunk = window.webpackChunk_N_E;
@@ -229,6 +232,10 @@
       && capture.goalUpdatedAt === (state.goal?.updatedAt ?? null);
   }
 
+  function rejectAfter(ms, message) {
+    return new Promise((_, reject) => setTimeout(() => reject(new Error(message)), ms));
+  }
+
   async function resume(id, capture) {
     active();
     sessionId(id);
@@ -261,10 +268,23 @@
       }
       if (state.continuation !== 1) return { started: false, reason: 'continuation-unavailable' };
       const stream = call('continueTurn', { id });
+      let transport;
+      try {
+        // 等客户端真的把续跑接上再报成功：请求发出不等于会话已经跑起来。
+        transport = await Promise.race([
+          stream,
+          rejectAfter(RESUME_START_TIMEOUT_MS, 'Continuation start timed out'),
+        ]);
+      } catch (error) {
+        // 请求可能已经落地：接住迟到的响应并关掉，别让它变成没人认领的幽灵启动。
+        Promise.resolve(stream)
+          .then(late => { try { late?.close?.(); } catch { /* 忽略 */ } })
+          .catch(() => {});
+        return { started: false, reason: 'resume-not-confirmed', error: String(error?.message || error) };
+      }
       background = true;
       void (async () => {
         try {
-          const transport = await stream;
           const iterable = transport?.frames ?? transport;
           if (!iterable?.[Symbol.asyncIterator]) throw new Error('Continuation stream unavailable');
           try { for await (const ignored of iterable) {} }

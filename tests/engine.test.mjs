@@ -59,14 +59,56 @@ test('disabling does not start a paused session', async () => {
   f.command({ id: 'disable', kind: 'configure', sessionId: 'test', enabled: false, limit: 100 }); await f.engine.tick();
   f.step(60000); await f.engine.tick(); assert.equal(f.resumes, 0); assert.equal(f.engine.item('test').enabled, false);
 });
-test('crash after persisted resume claim never repeats the start', async () => {
-  const f = fixture(); await f.engine.tick();
+function pendingClaim(f, overrides = {}) {
   const state = structuredClone(f.engine.state);
   state.engine.sessions[0].phase = 'resuming';
-  state.engine.sessions[0].budgetPause = { ownership: 'budget', resumeAllowed: false, capture: {}, resumeEligible: true };
+  // 崩溃时的落盘状态：认领已经写盘，但恢复请求未必发出去
+  state.engine.sessions[0].budgetPause = { ownership: 'budget', resumeAllowed: false, resumeEligible: true,
+    periodKey: '2026-11-17T05:00+08:00',
+    capture: { updatedAt: 1, lastMsgId: 'msg', goalId: null, goalUpdatedAt: null }, ...overrides };
+  return state;
+}
+
+test('a crash right after the resume claim retries instead of giving up', async () => {
+  const f = fixture(); await f.engine.tick();
   f.snapshot.running = false; f.snapshot.continuation = 1;
-  const restarted = new GuardEngine({ state, call: f.call, save: async () => {}, now: () => f.now });
-  await restarted.tick(); assert.equal(f.resumes, 0);
+  const restarted = new GuardEngine({ state: pendingClaim(f), call: f.call, save: async () => {}, now: () => f.now });
+  await restarted.tick();
+  assert.equal(restarted.item('test').phase, 'paused');
+  assert.equal(restarted.item('test').budgetPause.resumeAllowed, true);
+  await restarted.tick();
+  assert.equal(f.resumes, 1);
+  assert.equal(restarted.item('test').phase, 'active');
+});
+
+test('a resume that already took effect is not started twice', async () => {
+  const f = fixture(); await f.engine.tick();
+  const restarted = new GuardEngine({ state: pendingClaim(f), call: f.call, save: async () => {}, now: () => f.now });
+  await restarted.tick();
+  assert.equal(f.resumes, 0);
+  assert.equal(restarted.item('test').phase, 'active');
+  assert.equal(restarted.item('test').budgetPause, null);
+});
+
+test('a resume that advanced the session counts as done even after the turn ended', async () => {
+  const f = fixture(); await f.engine.tick();
+  f.snapshot.running = false; f.snapshot.continuation = 1; f.snapshot.lastMsgId = 'msg-after-resume';
+  const restarted = new GuardEngine({ state: pendingClaim(f), call: f.call, save: async () => {}, now: () => f.now });
+  await restarted.tick();
+  assert.equal(f.resumes, 0);
+  assert.equal(restarted.item('test').phase, 'active');
+});
+
+test('a pending claim stays resumable across a period change', async () => {
+  const f = fixture(); await f.engine.tick();
+  f.snapshot.running = false; f.snapshot.continuation = 1;
+  const restarted = new GuardEngine({ state: pendingClaim(f), call: f.call, save: async () => {}, now: () => f.now });
+  await restarted.tick();
+  f.step(10 * 60_000);                 // 跨过 10:00 计量周期
+  await restarted.tick();
+  // 跨周期时 resumeEligible 要按当前 resumeAllowed 重算：认领后中断过就必须还能拉起来
+  assert.equal(f.resumes, 1);
+  assert.equal(restarted.item('test').phase, 'active');
 });
 
 test('a sleep gap restarts the stale clock instead of stopping the session', async () => {
