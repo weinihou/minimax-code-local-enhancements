@@ -6,6 +6,54 @@
   // 续跑请求要在这个窗口内被客户端接上，否则不算恢复成功。
   const RESUME_START_TIMEOUT_MS = 10000;
 
+  // 客户端工厂的模块号和导出名都会随应用发布变化（3.1.21 把 .u 压成了 .uE），
+  // 所以按能力找，不认名字：命中模块号或标记串之后，用实际方法表确认。
+  const CLIENT_MODULE_HINTS = [76599];
+  const CLIENT_MODULE_MARKERS = ['DesktopService is unavailable for cloud conversations'];
+  const CLIENT_REQUIRED = ['abortSession', 'getSession', 'getSessionActivity'];
+
+  function clientFromExports(mod) {
+    if (!mod || typeof mod !== 'object') return null;
+    for (const value of Object.values(mod)) {
+      if (typeof value !== 'function' || value.length > 1) continue;
+      for (const args of [['local'], []]) {
+        let made;
+        try { made = value(...args); } catch { continue; }
+        if (!made || typeof made !== 'object') continue;
+        if (CLIENT_REQUIRED.every(name => typeof made[name] === 'function')) return made;
+      }
+    }
+    return null;
+  }
+
+  // 模块表里的键是字符串，运行时通常两种都收，但别只赌一种。
+  function requireModule(runtime, id) {
+    const numeric = Number(id);
+    const candidates = Number.isFinite(numeric) && String(numeric) === String(id) ? [numeric, id] : [id];
+    for (const candidate of candidates) {
+      try { return runtime(candidate); } catch { /* 换一种写法再试 */ }
+    }
+    return null;
+  }
+
+  function resolveClient(runtime) {
+    for (const id of CLIENT_MODULE_HINTS) {
+      const found = clientFromExports(requireModule(runtime, id));
+      if (found) return found;
+    }
+    const modules = runtime.m;
+    if (modules && typeof modules === 'object') {
+      for (const id of Object.keys(modules)) {
+        let source;
+        try { source = String(modules[id]); } catch { continue; }
+        if (!CLIENT_MODULE_MARKERS.some(marker => source.includes(marker))) continue;
+        const found = clientFromExports(requireModule(runtime, id));
+        if (found) return found;
+      }
+    }
+    throw new Error('Runtime client unavailable');
+  }
+
   let req = window.__QB_QUOTA__?.req;
   if (!req) {
     const chunk = window.webpackChunk_N_E;
@@ -13,7 +61,7 @@
     chunk.push([['credit_guard_' + crypto.randomUUID()], {}, runtime => { req = runtime; }]);
   }
   if (typeof req !== 'function') throw new Error('Runtime module capture failed');
-  const client = req(76599).u('local');
+  const client = resolveClient(req);
   const originals = Object.create(null);
   const wrappers = Object.create(null);
   const pending = new Map();
