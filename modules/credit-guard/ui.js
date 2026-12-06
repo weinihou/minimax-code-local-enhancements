@@ -48,6 +48,7 @@
     .credit-guard-dialog button:disabled { cursor:wait; opacity:.6; }
     .credit-guard-dialog .credit-guard-save { background:#7c3aed; color:white; border-color:#7c3aed; }
     .credit-guard-presets { display:flex; gap:6px; margin-top:8px; }
+    .credit-guard-spent { margin-top:10px; font-size:12px; opacity:.75; }
     .credit-guard-actions { display:flex; justify-content:flex-end; gap:8px; margin-top:14px; }
     .credit-guard-error { color:#f59e0b; margin-top:10px; overflow-wrap:anywhere; }
   `;
@@ -147,15 +148,37 @@
     form.style.setProperty('--cg-field', theme.dark ? '#ffffff0c' : '#00000005');
     form.style.setProperty('--cg-border', theme.dark ? '#ffffff26' : '#00000026');
     form.style.setProperty('--cg-scheme', theme.dark ? 'dark' : 'light');
-    form.innerHTML = '<h3>积分限额</h3><label><input type="checkbox" name="enabled">启用积分限额</label><label for="credit-guard-limit">限额</label><input id="credit-guard-limit" name="limit" aria-label="积分限额" type="number" min="0" step="any" required><div class="credit-guard-presets"><button type="button" data-limit="0">0</button><button type="button" data-limit="100">100</button><button type="button" data-limit="200">200</button></div><div class="credit-guard-error" role="alert" hidden></div><div class="credit-guard-actions"><button type="button" data-cancel>取消</button><button type="submit" class="credit-guard-save">保存</button></div>';
+    form.innerHTML = '<h3>积分限额</h3><label><input type="checkbox" name="enabled">启用积分限额</label><label for="credit-guard-limit">限额</label><input id="credit-guard-limit" name="limit" aria-label="积分限额" type="number" min="0" step="any" required><div class="credit-guard-presets"><button type="button" data-limit="0">0</button><button type="button" data-limit="100">100</button><button type="button" data-limit="200">200</button></div><div class="credit-guard-spent">本周期已消耗：<span data-spent>0</span></div><div class="credit-guard-error" role="alert" hidden></div><div class="credit-guard-actions"><button type="button" data-early title="清零本周期消耗；被限额停住的会话会立刻继续">提前恢复</button><button type="button" data-cancel>取消</button><button type="submit" class="credit-guard-save">保存</button></div>';
     const enabled = form.elements.namedItem('enabled');
     const limit = form.elements.namedItem('limit');
     enabled.checked = Boolean(record.enabled);
     limit.value = Number.isFinite(Number(record.limit)) && Number(record.limit) >= 0 ? String(record.limit ?? 0) : '0';
+    form.querySelector('[data-spent]').textContent = String(record.spent ?? 0);
     form.querySelectorAll('[data-limit]').forEach(button => {
       button.onclick = () => { limit.value = button.dataset.limit; limit.focus(); };
     });
     form.querySelector('[data-cancel]').onclick = closeDialog;
+    const early = form.querySelector('[data-early]');
+    early.disabled = !record.enabled;
+    early.onclick = async () => {
+      const error = form.querySelector('[role="alert"]');
+      error.hidden = true;
+      early.disabled = true;
+      try {
+        const bridge = window.__CREDIT_GUARD_BRIDGE__;
+        if (typeof bridge?.earlyResume !== 'function') throw new Error('积分限额服务尚未就绪');
+        const result = await bridge.earlyResume(sessionId);
+        if (result === false || result?.ok === false || result?.success === false || result?.error) {
+          throw new Error(result?.error || result?.message || '提前恢复失败');
+        }
+        if (!disposed && dialog === form) closeDialog();
+      } catch (cause) {
+        if (!disposed && dialog === form) {
+          error.textContent = cause?.message || String(cause);
+          error.hidden = false;
+        }
+      } finally { if (!disposed && dialog === form) early.disabled = !record.enabled; }
+    };
     form.onsubmit = async event => {
       event.preventDefault();
       const value = Number(limit.value);

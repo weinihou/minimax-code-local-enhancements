@@ -8,11 +8,12 @@ function fixture() {
   const snapshot = { sessionId: 'test', agentName: 'mavis', archived: false, running: true, waiting: false,
     continuation: 2, updatedAt: 1, lastMsgId: 'msg', goal: null, tasks: [] };
   const saves = [];
+  const acks = [];
   const call = async (method, ...args) => {
     if (method === 'credits') { if (unavailable) throw Error('offline'); return { balance, fetchedAt: now, scope: 'test-account' }; }
     if (method === 'snapshot') return structuredClone(snapshot);
     if (method === 'drain') return commands;
-    if (method === 'ack') { commands = commands.filter(x => x.id !== args[0]); return; }
+    if (method === 'ack') { acks.push({ id: args[0], result: args[1] }); commands = commands.filter(x => x.id !== args[0]); return; }
     if (method === 'stop') { stopCalls++; snapshot.running = false; snapshot.continuation = 1; return { accepted: true }; }
     if (method === 'resume') {
       resumeCalls++;
@@ -23,7 +24,7 @@ function fixture() {
     throw Error(method);
   };
   const engine = new GuardEngine({ call, save: async s => { saves.push(structuredClone(s)); }, now: () => now });
-  return { engine, snapshot, saves, call, get now() { return now; },
+  return { engine, snapshot, saves, acks, call, get now() { return now; },
     step: ms => { now += ms; }, spend: n => { balance -= n; }, offline: () => { unavailable = true; },
     online: () => { unavailable = false; }, failResume: () => { resumeFails = true; },
     get stops() { return stopCalls; }, get resumes() { return resumeCalls; },
@@ -185,4 +186,47 @@ test('a failed resume keeps the pause record and retries', async () => {
   f.step(11000); await f.engine.tick();
   assert.equal(f.resumes, 2);
   assert.equal(f.engine.item('test').phase, 'paused');
+});
+
+test('manual early resume clears the period spend and restarts the paused session at once', async () => {
+  const f = fixture(); await f.engine.tick();
+  f.spend(100); f.step(16000); await f.engine.tick(); await f.engine.tick();
+  assert.equal(f.engine.item('test').phase, 'paused');
+  assert.equal(f.engine.item('test').spent, 100);
+  f.command({ id: 'early', kind: 'earlyResume', sessionId: 'test' });
+  await f.engine.tick();
+  assert.equal(f.resumes, 1);
+  assert.equal(f.engine.item('test').phase, 'active');
+  assert.equal(f.engine.item('test').spent, 0);
+  assert.equal(f.acks.at(-1).result.ok, true);
+});
+
+test('manual early resume re-arms a pause whose fingerprint went stale', async () => {
+  const f = fixture(); await f.engine.tick();
+  f.spend(100); f.step(16000); await f.engine.tick(); await f.engine.tick();
+  f.snapshot.lastMsgId = 'changed-after-restart';   // 正常路径会把这判成用户接管
+  f.command({ id: 'early-stale', kind: 'earlyResume', sessionId: 'test' });
+  await f.engine.tick();
+  assert.equal(f.resumes, 1);
+  assert.equal(f.engine.item('test').phase, 'active');
+});
+
+test('manual early resume on a running session only clears the counter', async () => {
+  const f = fixture(); await f.engine.tick();
+  f.spend(50); f.step(16000); await f.engine.tick();
+  assert.equal(f.engine.item('test').phase, 'active');
+  f.command({ id: 'early-running', kind: 'earlyResume', sessionId: 'test' });
+  await f.engine.tick();
+  assert.equal(f.resumes, 0);
+  assert.equal(f.engine.item('test').spent, 0);
+  assert.equal(f.engine.item('test').phase, 'active');
+});
+
+test('manual early resume is refused without an enabled limit', async () => {
+  const f = fixture(); await f.engine.tick();
+  f.command({ id: 'early-missing', kind: 'earlyResume', sessionId: 'missing' });
+  await f.engine.tick();
+  const ack = f.acks.at(-1);
+  assert.equal(ack.id, 'early-missing');
+  assert.equal(ack.result.ok, false);
 });

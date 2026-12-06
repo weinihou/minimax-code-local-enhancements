@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {
   getPeriodKey, createState, configureSession, recordBalance, advancePeriod,
   captureBudgetPause, cancelResume, getEligibleResumes, getPauseCandidates, takeBudgetResume,
-  pauseLive, pauseResumableNow, clearBaseline, cancelPendingResumes,
+  pauseLive, pauseResumableNow, clearBaseline, cancelPendingResumes, clearSessionSpend,
 } from '../modules/credit-guard/core.mjs';
 
 const now = Date.parse('2026-11-18T01:00:00+08:00');
@@ -175,4 +175,23 @@ test('a daemon restart keeps pending resumes but an explicit disable cancels the
   const cancelled = cancelPendingResumes(state, { enabled: false });
   assert.equal(pauseLive(item(cancelled)), false);
   assert.equal(item(cancelled).phase, 'manual');
+});
+
+test('clearing the spend re-arms a budget pause with the current fingerprint', () => {
+  let state = paused();
+  assert.equal(item(state).spent, 10);
+  assert.equal(pauseResumableNow(item(state)), false);
+  const cleared = clearSessionSpend(state, 'a', { capture: { updatedAt: 'now' } }, now);
+  assert.equal(item(cleared).spent, 0);
+  assert.equal(item(cleared).budgetPause.resumeEligible, true);
+  assert.deepEqual(item(cleared).budgetPause.capture, { updatedAt: 'now' });
+  assert.equal(pauseResumableNow(item(cleared)), true);
+  assert.equal(item(cleared).phase, 'paused');
+});
+
+test('clearing the spend refuses a session without an enabled limit', () => {
+  let state = configureSession(createState(now), config('a', { enabled: false }), now);
+  state = sample(state, 100);
+  assert.throws(() => clearSessionSpend(state, 'a', {}, now), /enabled budget/);
+  assert.throws(() => clearSessionSpend(state, 'missing', {}, now), /Unknown session/);
 });

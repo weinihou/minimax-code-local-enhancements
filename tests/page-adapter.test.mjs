@@ -73,3 +73,23 @@ test('idle proof resolves the client without relying on a fixed export name', as
   const result = await runInNewContext(activityExpression(['s1'], 100000), context);
   assert.equal(result.safe, true);
 });
+
+test('the early-resume bridge waits for the engine acknowledgement', async () => {
+  const client = makeClient();
+  const req = id => {
+    if (Number(id) === 76599) return { uE: () => client };
+    throw new Error('unknown module ' + id);
+  };
+  const { window, context } = pageWindow(req);
+  runInNewContext(adapterSource, context);
+  const bridge = window.__CREDIT_GUARD_BRIDGE__;
+  const pending = bridge.earlyResume('s1');
+  assert.equal(typeof pending?.then, 'function', '必须返回 promise，不能是即发即忘的命令对象');
+  const command = window.__CREDIT_GUARD_PAGE__.commands.at(-1);
+  assert.equal(command.kind, 'earlyResume');
+  assert.equal(command.sessionId, 's1');
+  window.__CREDIT_GUARD_PAGE__.ack(command.id, { ok: false, error: '该会话没有开启积分限额' });
+  const result = await pending;
+  assert.equal(result.ok, false);
+  assert.equal(result.error, '该会话没有开启积分限额');
+});

@@ -151,6 +151,23 @@ export function cancelResume(state, sessionId, now = Date.now()) {
   return next;
 }
 
+// 用户手动提前恢复：本周期消耗清零，守护停住的会话立刻变得可拉起。
+// 指纹按当前状态重取：用户明确点了恢复，就不该被旧指纹判成「用户接管过」。
+export function clearSessionSpend(state, sessionId, { capture = null } = {}, now = Date.now()) {
+  const next = advancePeriod(state, now).state;
+  const item = session(next, sessionId);
+  if (!item.enabled) throw new Error('Session has no enabled budget');
+  item.spent = 0;
+  item.error = null;
+  const pause = item.budgetPause;
+  if (pause && pause.ownership === 'budget' && pause.resumeAllowed) {
+    if (capture) pause.capture = copy(capture);
+    pause.resumeEligible = true;
+    item.phase = 'paused';
+  }
+  return next;
+}
+
 // 只有明确停用才取消待恢复的会话：进程重启不该毁掉等待中的自动恢复
 export function cancelPendingResumes(state, { enabled }) {
   if (enabled) return state;

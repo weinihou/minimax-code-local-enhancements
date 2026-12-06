@@ -1,5 +1,5 @@
 import { createState, advancePeriod, recordBalance, configureSession, cancelResume,
-  pauseLive, pauseResumableNow, clearBaseline } from './core.mjs';
+  pauseLive, pauseResumableNow, clearBaseline, clearSessionSpend } from './core.mjs';
 import { captureOf, sameCapture, nextReset } from './lib.mjs';
 const liveTasks = s => (s.tasks || []).filter(t => [0, 1, 2].includes(t.status));
 const errorText = e => String(e?.message || e).slice(0, 500);
@@ -68,6 +68,15 @@ export class GuardEngine {
           }
           item.enabledAt = this.now();
         }
+      } else if (cmd.kind === 'earlyResume') {
+        const item = this.item(cmd.sessionId);
+        if (!item) throw Error('该会话没有开启过积分限额');
+        if (!item.enabled) throw Error('该会话没有开启积分限额');
+        if (item.phase === 'stopping' || item.phase === 'stop-error') throw Error('正在停止中，请稍后再试');
+        const snap = await this.call('snapshot', cmd.sessionId);
+        if (snap.archived) throw Error('归档会话无法恢复');
+        // 清零本周期消耗；守护停住的会话按当前状态重新变得可拉起
+        this.state.engine = clearSessionSpend(this.state.engine, cmd.sessionId, { capture: captureOf(snap) }, this.now());
       } else if (cmd.kind === 'cancelResume' || cmd.kind === 'watchdogStop') {
         if (this.item(cmd.sessionId)) {
           this.state.engine = cancelResume(this.state.engine, cmd.sessionId, this.now());

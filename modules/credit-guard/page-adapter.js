@@ -367,6 +367,21 @@
     },
     cancelResume(id) {
       return enqueue('cancelResume', { sessionId: sessionId(typeof id === 'object' ? id?.sessionId : id) });
+    },
+    earlyResume(id) {
+      try {
+        active();
+        const session = sessionId(typeof id === 'object' ? id?.sessionId : id);
+        const command = enqueue('earlyResume', { sessionId: session });
+        // 要等引擎确认：清零与拉起都可能失败，UI 得知道真实结果。
+        return new Promise((resolve, reject) => {
+          const timer = setTimeout(() => {
+            pending.delete(command.id);
+            reject(new Error('Credit guard acknowledgement timed out; the request stays queued'));
+          }, 30000);
+          pending.set(command.id, { resolve, reject, timer });
+        });
+      } catch (error) { return Promise.reject(error); }
     }
   };
 
